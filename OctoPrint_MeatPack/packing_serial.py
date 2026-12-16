@@ -5,7 +5,18 @@ from threading import Thread
 import time
 import re
 import enum
+from collections import deque
 from array import array
+
+
+# Commands handled by Marlin's EMERGENCY_PARSER. Marlin scans the raw serial stream for these
+# in the receive ISR, *before* MeatPack decoding, so they only work if sent as plain text.
+#   M108 (break/continue), M112 (kill), M410 (quickstop), M524 (abort SD print), M496 (stop resonance test),
+#   M876 S<n> (host prompt response; other M876 forms such as "M876 P1" are ordinary commands),
+#   M293/M294 (babystep, EP_BABYSTEPPING)
+# Accepts an optional line number ("N123 ") and is case-insensitive (GCODE_CASE_INSENSITIVE).
+_EMERGENCY_CMD_RE = re.compile(
+    rb"^\s*(?:N\s*-?\d+\s*)?M\s*(?:(?:108|112|410|524|496|293|294)(?!\d)|876\s*S\s*\d)", re.IGNORECASE)
 
 
 class MPSyncedConfigFlags(enum.IntEnum):
@@ -87,6 +98,9 @@ class PackingSerial(Serial):
         self._already_initialized = False
 
         self._buffer = list()
+        # MeatPack state reports ("OFF", "ON") we expect back from the device after wrapping an
+        # emergency command in a disable/enable pair. See _wrap_emergency_line().
+        self._expected_reports = deque()
         self._song_player = None
         self._song_player_thread = None
 
@@ -168,6 +182,7 @@ class PackingSerial(Serial):
 # -------------------------------------------------------------------------------
     def _reset_config_sync_state(self):
         self._confirmed_sync = False
+        self._expected_reports.clear()
         for i in range(0, len(MPSyncedConfigFlags)):
             self._config_sync_flags[i] = 0
 
@@ -207,6 +222,16 @@ class PackingSerial(Serial):
                     if new_version != self._protocol_version:
                         self._log("Detected MeatPack protocol version V{}".format(new_version))
                     self._protocol_version = int(protocol_match.group(1))
+
+            # Reports caused by our own temporary packing toggle around an emergency command are
+            # expected. Swallow them so they don't trigger a (needless) re-sync cycle.
+            if self._expected_reports:
+                reported = "ON" if " ON" in read_str else ("OFF" if " OFF" in read_str else None)
+                if reported is not None and reported == self._expected_reports[0]:
+                    self._expected_reports.popleft()
+                    return bytes()
+                # Anything else means we lost track. Drop expectations and fall through to a normal re-sync.
+                self._expected_reports.clear()
 
             sync_pending_buf = self._sync_pending
 
@@ -343,9 +368,38 @@ class PackingSerial(Serial):
                 self._buffer *= 0
 
 # -------------------------------------------------------------------------------
+    def _wrap_emergency_line(self, line):
+        """Send a line for Marlin's emergency parser as plain text.
+
+        The emergency parser runs in the serial ISR on the raw (still packed) byte stream, so a packed
+        M108/M112/M410/M524/M876... is never recognized. Briefly disable packing around the line:
+
+            FF FF FA            disable packing
+            \\n                 an empty line, which Marlin ignores. Needed because the 0xFF bytes put the
+                                emergency parser into "ignore until end of line" state.
+            <plain line>\\n
+            FF FF FB            re-enable packing
+
+        The line is sent in one write, and the previous line always ends on a byte boundary, so the
+        device is never switched mid-line. Marlin reports each state change, which is expected.
+        """
+        if not line.endswith(b"\n"):
+            line += b"\n"
+        self._expected_reports.append("OFF")
+        self._expected_reports.append("ON")
+        out = bytearray(mp.get_command_bytes(mp.MPCommand_DisablePacking))
+        out += b"\n"
+        out += line
+        out += mp.get_command_bytes(mp.MPCommand_EnablePacking)
+        return bytes(out)
+
+# -------------------------------------------------------------------------------
     def _process_line_bytes(self, line):
         if not self._packing_enabled:
             return line
+        if _EMERGENCY_CMD_RE.match(line):
+            self._log("Sending emergency command unpacked: {}".format(line.strip().decode("UTF-8", errors="ignore")))
+            return self._wrap_emergency_line(line)
         str_line = line.decode("UTF-8", errors="ignore")
         if self.play_song_on_print_complete:
             if "M84" in str_line:
