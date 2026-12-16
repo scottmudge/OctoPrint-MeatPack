@@ -37,6 +37,8 @@ If using a Prusa MK3, I also recommend creating a local fork of the MeatPack MK3
 3. A feature called "Whitespace Removal", which strips away all unnecessary whitespace from outgoing gcode on the serial port. This also allows the 'E' character to be packed in place of the ' ' space character. This effectively boosts the compression ratio down to 0.55!
 4. Added an optional feature (can be enabled in plugin settings) to play a "meatball" song on the printer after a print is completed.  See the bottom of the readme why everything is "meat" themed.
 
+5. Commands handled by Marlin's emergency parser (`M108`, `M112`, `M410`, `M524`, `M876`, etc.) are sent *unpacked*. Marlin's parser examines the raw serial stream before MeatPack decoding, so a packed `M876 S<n>` (host prompt response) or `M112` would never be seen. The plugin briefly disables packing around such a line and re-enables it afterwards.
+
 ## Installation
 
 **UPDATE:** OctoPrint has approved this plugin for the official plugin repository, so it should be available to install via the in-built plugin manager now. If you'd still rather manually install it, please follow the instructions below.
